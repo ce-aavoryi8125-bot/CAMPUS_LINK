@@ -51,7 +51,9 @@ class Stage53ProductionConfigTestSuite(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_02_readyz_readiness_probe(self):
-        response = self.client.get('/readyz')
+        redis_health = {"status": "unreachable", "enabled": True, "latency_ms": None}
+        with patch("app.check_redis_health", return_value=redis_health):
+            response = self.client.get('/readyz')
         self.assertIn(response.status_code, (200, 503))
         data = json.loads(response.data)
         
@@ -63,6 +65,7 @@ class Stage53ProductionConfigTestSuite(unittest.TestCase):
         db_check = data["checks"]["database"]
         self.assertEqual(db_check["status"], "healthy")
         self.assertIn("latency_ms", db_check)
+        self.assertEqual(data["checks"]["redis"]["status"], "unreachable")
         print(f"  [OK] PASS (02) | /readyz probe evaluated database ({db_check['engine']}) and Redis connectivity")
 
     # -------------------------------------------------------------------------
@@ -71,7 +74,9 @@ class Stage53ProductionConfigTestSuite(unittest.TestCase):
 
     def test_03_readyz_and_status_secret_masking(self):
         # Verify /readyz output doesn't contain raw secret values
-        res_ready = self.client.get('/readyz')
+        redis_health = {"status": "unreachable", "enabled": True, "latency_ms": None}
+        with patch("app.check_redis_health", return_value=redis_health):
+            res_ready = self.client.get('/readyz')
         raw_ready_str = res_ready.data.decode('utf-8')
         
         self.assertNotIn("campuslink_umat_secret_key_2026", raw_ready_str)

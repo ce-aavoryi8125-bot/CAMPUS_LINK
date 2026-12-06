@@ -22,13 +22,14 @@ import sys
 import os
 from decimal import Decimal
 from PIL import Image
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from app import app
 from core.config import PlatformConfig, CommissionService
 from core.security import hash_password, verify_password, create_access_token, decode_access_token
-from core.rate_limiter import get_rate_limiter
+from core.rate_limiter import InMemorySlidingWindowLimiter
 import db_engine
 
 class CampusLinkSecurityTestSuite(unittest.TestCase):
@@ -36,7 +37,11 @@ class CampusLinkSecurityTestSuite(unittest.TestCase):
     def setUp(self):
         app.testing = True
         self.client = app.test_client()
-        get_rate_limiter().reset() # Reset rate limit buckets for clean isolation
+        # Use a per-test limiter so security tests never reset shared Redis keys.
+        self.rate_limiter = InMemorySlidingWindowLimiter()
+        self.rate_limiter_patcher = patch("core.rate_limiter._global_limiter", self.rate_limiter)
+        self.rate_limiter_patcher.start()
+        self.addCleanup(self.rate_limiter_patcher.stop)
 
         # Generate tokens for test personas
         # User 1: Albert Boateng (Verified Student / Lender)
@@ -271,13 +276,15 @@ class CampusLinkSecurityTestSuite(unittest.TestCase):
         # /api/auth/login allows max 5 requests per 60s
         login_payload = json.dumps({"email": "ce-aavoryi8125@st.umat.edu.gh", "password": "WrongPassword"})
         
-        # Send 5 requests (allowed)
-        for _ in range(5):
-            res = self.client.post('/api/auth/login', data=login_payload, content_type='application/json')
-            self.assertIn(res.status_code, [401, 200])
+        # Pin the sliding-window clock so this assertion is independent of wall-clock minute changes.
+        with patch("core.rate_limiter.time.time", return_value=1_800_000_000.0):
+            # Send 5 requests (allowed)
+            for _ in range(5):
+                res = self.client.post('/api/auth/login', data=login_payload, content_type='application/json')
+                self.assertIn(res.status_code, [401, 200])
 
-        # 6th request must trigger HTTP 429 Too Many Requests
-        res_6 = self.client.post('/api/auth/login', data=login_payload, content_type='application/json')
+            # 6th request must trigger HTTP 429 Too Many Requests
+            res_6 = self.client.post('/api/auth/login', data=login_payload, content_type='application/json')
         self.assertEqual(res_6.status_code, 429)
         data = json.loads(res_6.data)
         self.assertIn("Rate limit exceeded", data["message"])

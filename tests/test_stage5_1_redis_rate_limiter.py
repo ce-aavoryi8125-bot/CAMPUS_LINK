@@ -18,56 +18,85 @@ import json
 import os
 import sys
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from app import app
 from core.config import PlatformConfig
-from core.redis_client import get_redis_client, is_redis_available, check_redis_health, reset_redis_client
+from core.redis_client import is_redis_available, check_redis_health
 from core.rate_limiter import (
     InMemorySlidingWindowLimiter,
     RedisSlidingWindowLimiter,
     DistributedRateLimiter,
-    get_rate_limiter,
     rate_limit
 )
+
+
+class FakeRedisClient:
+    """Small local Redis test double with only the operations under test."""
+
+    def __init__(self):
+        self.evalsha_result = [1, 0]
+        self.eval_result = [1, 0]
+        self.loaded_script = None
+
+    def ping(self):
+        return True
+
+    def script_load(self, script):
+        self.loaded_script = script
+        return "local-test-script-sha"
+
+    def evalsha(self, *args):
+        return self.evalsha_result
+
+    def eval(self, *args):
+        return self.eval_result
+
 
 class Stage51RedisRateLimiterTestSuite(unittest.TestCase):
 
     def setUp(self):
         app.testing = True
         self.client = app.test_client()
-        self.limiter = get_rate_limiter()
-        self.limiter.reset()
+        # Keep tests isolated from any Redis service configured on this machine.
+        self.limiter = DistributedRateLimiter()
 
     def tearDown(self):
-        self.limiter.reset()
-        reset_redis_client()
+        self.limiter.in_memory.reset()
 
     # -------------------------------------------------------------------------
     # 1. REDIS CLIENT & HEALTH PROBES
     # -------------------------------------------------------------------------
 
     def test_01_redis_healthcheck_structure(self):
-        health = check_redis_health()
+        fake_redis = FakeRedisClient()
+        with patch('core.redis_client.HAS_REDIS', True), \
+                patch.object(PlatformConfig, 'REDIS_ENABLED', True), \
+                patch('core.redis_client.get_redis_client', return_value=fake_redis):
+            health = check_redis_health()
         self.assertIsInstance(health, dict)
         self.assertIn("status", health)
         self.assertIn("enabled", health)
+        self.assertEqual(health["status"], "healthy")
         print(f"  [OK] PASS (01) | Redis health probe returned status: {health['status']}")
 
     def test_02_redis_unreachability_graceful_fallback(self):
-        # Force Redis client to point to an unreachable port
-        with patch.object(PlatformConfig, 'REDIS_URL', 'redis://127.0.0.1:65534/0'):
-            with patch.object(PlatformConfig, 'REDIS_CONNECT_TIMEOUT_SEC', 0.2):
-                reset_redis_client()
-                avail = is_redis_available(force_check=True)
-                self.assertFalse(avail, "Unreachable Redis must report available=False")
-                
-                # Verify rate limiter still functions seamlessly via fallback
-                allowed, retry_after = self.limiter.is_allowed("test:fallback:key", 3, 10)
-                self.assertTrue(allowed, "Fallback in-memory limiter must permit initial request")
-                print("  [OK] PASS (02) | Graceful fallback to in-memory limiter on Redis unreachability verified")
+        # Simulate an unavailable Redis client without opening a real socket.
+        with patch('core.redis_client.HAS_REDIS', True), \
+                patch.object(PlatformConfig, 'REDIS_ENABLED', True), \
+                patch('core.redis_client.get_redis_client', return_value=None), \
+                patch('core.redis_client._redis_available', None), \
+                patch('core.redis_client._last_health_check_time', 0.0):
+            avail = is_redis_available(force_check=True)
+            self.assertFalse(avail, "Unavailable Redis must report available=False")
+
+            # Verify the coordinator transparently uses its local in-memory limiter.
+            allowed, retry_after = self.limiter.is_allowed("test:fallback:key", 3, 10)
+            self.assertTrue(allowed, "Fallback in-memory limiter must permit initial request")
+            self.assertEqual(retry_after, 0)
+        print("  [OK] PASS (02) | Graceful fallback to in-memory limiter on Redis unreachability verified")
 
     # -------------------------------------------------------------------------
     # 2. IN-MEMORY SLIDING-WINDOW ENFORCEMENT & EXPIRATION
@@ -116,23 +145,24 @@ class Stage51RedisRateLimiterTestSuite(unittest.TestCase):
 
     def test_05_redis_limiter_lua_mock_execution(self):
         redis_limiter = RedisSlidingWindowLimiter()
-        mock_redis = MagicMock()
+        fake_redis = FakeRedisClient()
         
         # Scenario A: Under limit (returns [1, 0])
-        mock_redis.eval.return_value = [1, 0]
-        mock_redis.evalsha.return_value = [1, 0]
+        fake_redis.eval_result = [1, 0]
+        fake_redis.evalsha_result = [1, 0]
         
-        with patch('core.rate_limiter.get_redis_client', return_value=mock_redis):
+        with patch('core.rate_limiter.get_redis_client', return_value=fake_redis):
             allowed, retry = redis_limiter.is_allowed("simulated:key", 5, 60)
             self.assertTrue(allowed)
             self.assertEqual(retry, 0)
             
         # Scenario B: Over limit (returns [0, 42])
-        mock_redis.evalsha.return_value = [0, 42]
-        with patch('core.rate_limiter.get_redis_client', return_value=mock_redis):
+        fake_redis.evalsha_result = [0, 42]
+        with patch('core.rate_limiter.get_redis_client', return_value=fake_redis):
             allowed, retry = redis_limiter.is_allowed("simulated:key", 5, 60)
             self.assertFalse(allowed)
             self.assertEqual(retry, 42)
+        self.assertIsNotNone(fake_redis.loaded_script)
         print("  [OK] PASS (05) | Redis Lua script evaluation and retry-after parsing verified")
 
     # -------------------------------------------------------------------------
@@ -150,18 +180,22 @@ class Stage51RedisRateLimiterTestSuite(unittest.TestCase):
             return {"success": True, "message": "OK"}
             
         test_client = isolated_app.test_client()
-        
-        # Request 1: OK
-        res1 = test_client.get('/test/ratelimit/endpoint')
-        self.assertEqual(res1.status_code, 200)
-        
-        # Request 2: OK
-        res2 = test_client.get('/test/ratelimit/endpoint')
-        self.assertEqual(res2.status_code, 200)
-        
-        # Request 3: HTTP 429 Too Many Requests
-        res3 = test_client.get('/test/ratelimit/endpoint')
-        self.assertEqual(res3.status_code, 429)
+        local_limiter = InMemorySlidingWindowLimiter()
+
+        # Pin the limiter clock so the test behaves identically across minute rollovers.
+        with patch('core.rate_limiter._global_limiter', local_limiter), \
+                patch('core.rate_limiter.time.time', return_value=1_800_000_000.0):
+            # Request 1: OK
+            res1 = test_client.get('/test/ratelimit/endpoint')
+            self.assertEqual(res1.status_code, 200)
+
+            # Request 2: OK
+            res2 = test_client.get('/test/ratelimit/endpoint')
+            self.assertEqual(res2.status_code, 200)
+
+            # Request 3: HTTP 429 Too Many Requests
+            res3 = test_client.get('/test/ratelimit/endpoint')
+            self.assertEqual(res3.status_code, 429)
         data = json.loads(res3.data)
         self.assertFalse(data["success"])
         self.assertIn("Rate limit exceeded", data["message"])

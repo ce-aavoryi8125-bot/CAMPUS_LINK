@@ -24,6 +24,7 @@ import uuid
 from decimal import Decimal, ROUND_HALF_UP
 import hmac
 import hashlib
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -33,7 +34,7 @@ from core.config import CommissionService
 from core.wallet_service import FinancialService, SYSTEM_ESCROW_USER_ID
 from core.momo_adapter import get_payment_gateway, MockMoMoAdapter
 from core.reconciliation import ReconciliationEngine
-from core.rate_limiter import get_rate_limiter
+from core.rate_limiter import InMemorySlidingWindowLimiter
 import db_engine
 
 class CampusLinkFinancialTestSuite(unittest.TestCase):
@@ -42,7 +43,11 @@ class CampusLinkFinancialTestSuite(unittest.TestCase):
         app.testing = True
         self.client = app.test_client()
         self.gateway = get_payment_gateway()
-        get_rate_limiter().reset()
+        # Give each test a local limiter instead of clearing shared Redis buckets.
+        self.rate_limiter = InMemorySlidingWindowLimiter()
+        self.rate_limiter_patcher = patch("core.rate_limiter._global_limiter", self.rate_limiter)
+        self.rate_limiter_patcher.start()
+        self.addCleanup(self.rate_limiter_patcher.stop)
 
         # Personas:
         # User 1: Albert Boateng (Student / Lender / Provider)
